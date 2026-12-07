@@ -19,6 +19,9 @@
 
       use adz_mem
       use adz_options
+      use gem_options
+      use glb_ld
+      use gmm_tracers
       use omp_timing
       use HORgrid_options
       use lun
@@ -43,18 +46,29 @@
 
       character(len=8) :: name_tr_S
       logical :: Bermejo_Conde_L,Clip_L,ILMC_L,LAM_L
-      integer :: n,i,j,k,i0,in,j0,jn,k0,F_nptr,wp,deb,num,i0_c,in_c,j0_c,jn_c
+      integer :: n,m,i,j,k,i0,in,j0,jn,k0,F_nptr,wp,deb,num,i0_c,in_c,j0_c,jn_c, &
+                 n_ilmc,m_start
       integer, save :: n_bc = 0
       integer, save :: n_bc_TOTAL
       logical, save :: done_store_BC_L = .false.
+      logical, save :: done_ilmc_init_L = .false.
       type(meta_tracers), dimension(:), pointer :: F_post
+      integer, allocatable, dimension(:) :: ilmc_idx
+
+      interface
+         subroutine ILMC_LAM ( F_ns, F_name_S, F_i0, F_in, F_j0, F_jn, F_xch_halo_L )
+            character(len=*), intent(in) :: F_name_S
+            integer, intent(in) :: F_ns, F_i0, F_in, F_j0, F_jn
+            logical, intent(in), optional :: F_xch_halo_L
+         end subroutine ILMC_LAM
+      end interface
 !
 !---------------------------------------------------------------------
 !
       LAM_L = .not.Grd_yinyang_L
 
 !      call gtmg_start (38, 'C_TR_POST', 33)
-      
+
       if (F_wp /=0) then
 
          !--------------------------------------------------------------------------------------------------
@@ -66,6 +80,9 @@
 
          if (F_wp==1) F_nptr = Tr3d_ntrTRICUB_WP
          if (F_wp==2) F_nptr = Tr3d_ntrBICHQV_WP
+
+         allocate (ilmc_idx(max(1,F_nptr)))
+         n_ilmc = 0
 
          do n=1,F_nptr
 
@@ -99,9 +116,12 @@
 
             if (.not.Bermejo_Conde_L.and..not.ILMC_L) cycle
 
-            !Apply ILMC Shape-preserving: Reset Monotonicity without changing Mass: Sorensen et al,ILMC, 2013,GMD
-            !----------------------------------------------------------------------------------------------------
-            if (ILMC_L) call ILMC_LAM ( n, name_tr_S, Adz_i0, Adz_in, Adz_j0, Adz_jn )
+            !Collect tracers requiring ILMC for up-front halo exchange + OpenMP compute
+            !--------------------------------------------------------------------------
+            if (ILMC_L) then
+               n_ilmc = n_ilmc + 1
+               ilmc_idx(n_ilmc) = n
+            end if
 
             if (.not.Bermejo_Conde_L) cycle
 
@@ -115,6 +135,68 @@
             Adz_bc(n_bc)%wp = F_wp
 
          end do
+
+         !--------------------------------------------------------------------
+         !Apply ILMC Shape-preserving: Zero-Copy Halo Exchange + Tracer Compute
+         !--------------------------------------------------------------------
+         if (n_ilmc > 0) then
+
+            !Exchange air mass halo once if needed (outside OpenMP region)
+            !-------------------------------------------------------------
+            if (Adz_set_post_tr == 1) then
+               call rpn_comm_xch_halo (airm0, l_minx,l_maxx,l_miny,l_maxy, &
+                                       l_ni,l_nj,l_nk,G_halox,G_haloy,.false.,.false.,l_ni,0)
+               Adz_set_post_tr = 0
+            end if
+
+            !Exchange all ILMC tracer halos directly before the compute loop
+            !(zero-copy; breaks per-tracer LOOP__ <-> X_HALO stall barrier)
+            !---------------------------------------------------------------
+            do m=1,n_ilmc
+               n = ilmc_idx(m)
+               call rpn_comm_xch_halo (Adz_stack(n)%dst, l_minx,l_maxx,l_miny,l_maxy, &
+                                       l_ni,l_nj,l_nk,G_halox,G_haloy,.false.,.false.,l_ni,0)
+               call rpn_comm_xch_halo (Adz_post(n)%min,  l_minx,l_maxx,l_miny,l_maxy, &
+                                       l_ni,l_nj,l_nk,G_halox,G_haloy,.false.,.false.,l_ni,0)
+               call rpn_comm_xch_halo (Adz_post(n)%max,  l_minx,l_maxx,l_miny,l_maxy, &
+                                       l_ni,l_nj,l_nk,G_halox,G_haloy,.false.,.false.,l_ni,0)
+            end do
+
+            !Run ILMC_LAM serially when verbose diagnostics are active (saved mass_adv_8),
+            !or initialize one-time shared offset tables on the very first call before OMP
+            !-----------------------------------------------------------------------------
+            if (Adz_verbose > 0) then
+
+               do m=1,n_ilmc
+                  n = ilmc_idx(m)
+                  name_tr_S = 'TR/'//trim(F_post(n)%name)//':M'
+                  call ILMC_LAM ( n, name_tr_S, Adz_i0, Adz_in, Adz_j0, Adz_jn, .false. )
+               end do
+
+            else
+
+               m_start = 1
+               if (.not.done_ilmc_init_L) then
+                  n = ilmc_idx(1)
+                  name_tr_S = 'TR/'//trim(F_post(n)%name)//':M'
+                  call ILMC_LAM ( n, name_tr_S, Adz_i0, Adz_in, Adz_j0, Adz_jn, .false. )
+                  done_ilmc_init_L = .true.
+                  m_start = 2
+               end if
+
+               !$omp parallel do default(shared) private(m,n,name_tr_S) schedule(dynamic)
+               do m=m_start,n_ilmc
+                  n = ilmc_idx(m)
+                  name_tr_S = 'TR/'//trim(F_post(n)%name)//':M'
+                  call ILMC_LAM ( n, name_tr_S, Adz_i0, Adz_in, Adz_j0, Adz_jn, .false. )
+               end do
+               !$omp end parallel do
+
+            end if
+
+         end if
+
+         deallocate (ilmc_idx)
 
          if (.not.done_store_BC_L) n_bc_TOTAL = n_bc
 

@@ -15,7 +15,7 @@
 
 !**s/r ILMC_LAM - Ensures monotonicity of interpolated field while preserving mass (Sorenson et al.,2013)
 
-      subroutine ILMC_LAM ( F_ns, F_name_S, F_i0, F_in, F_j0, F_jn )
+      subroutine ILMC_LAM ( F_ns, F_name_S, F_i0, F_in, F_j0, F_jn, F_xch_halo_L )
 
       use adz_mem
       use adz_options
@@ -37,6 +37,7 @@
       !---------
       character(len=*), intent(in)  :: F_name_S
       integer, intent(in) :: F_ns, F_i0, F_in, F_j0, F_jn
+      logical, intent(in), optional :: F_xch_halo_L
 
       !object
       !===============================================================================================================
@@ -46,17 +47,28 @@
       !===============================================================================================================
 
       logical, save :: done_allocate_L=.false.
+      integer, save :: max_cell=0
 
-      integer :: i,j,k,sweep,i_rd,j_rd,k_rd,ii,ix,jx,kx,kx_m,kx_p,j1,j2, &
-                 reset(Adz_k0t:l_nk,5),w1,w2,size,n,il,ir,jl,jr,offi,offj,ext, &
+      integer :: i,j,k,sweep,i_rd,j_rd,k_rd,ii,di,dj,dk,dk_m,dk_p, &
+                 reset(Adz_k0t:l_nk,5),w1,w2,n_valid,il,ir,jl,jr,offi,offj,ext, &
                  g_i0,g_in,g_j0,g_jn,il_,ir_,jl_,jr_,il_cor,ir_cor,jl_cor,jr_cor,err
 
-      real :: sweep_max(400),sweep_min(400),m_use_max,m_use_min,m_sweep_max,m_sweep_min, &
+      !Shared read-only ordered shell offset tables (replaces per-point sweep_rd)
+      !--------------------------------------------------------------------------
+      integer, save, allocatable, dimension(:)   :: n_off
+      integer, save, allocatable, dimension(:,:) :: off_i,off_j,off_k
+
+      !Thread-local scratch arrays sized from the largest configured shell
+      !-------------------------------------------------------------------
+      real, allocatable, dimension(:)    :: sweep_max,sweep_min
+      integer, allocatable, dimension(:) :: i_buf,j_buf,k_buf
+
+      real :: m_use_max,m_use_min,m_sweep_max,m_sweep_min, &
               o_shoot,u_shoot,ratio_max,ratio_min
 
       real, pointer, dimension(:,:,:) :: F_ilmc,air_mass_m
 
-      logical :: limit_i_L
+      logical :: limit_i_L,interior_L,do_xch_halo_L
 
       logical, save :: done_print_L=.false.
 !
@@ -129,89 +141,71 @@
 
          end if
 
+         done_print_L = .true.
+
       end if
 
-      done_print_L = .true.
-
-      !Allocation and Define surrounding cells for each sweep
-      !------------------------------------------------------
+      !Allocation and Define shared ordered shell offsets for each sweep
+      !-----------------------------------------------------------------
       if (.NOT.done_allocate_L) then
 
 !         call gtmg_start (93, 'ALLOC_', 73)
 
-         !Allocation
-         !----------
-         allocate (sweep_rd(Adz_ILMC_sweep_max,il:ir,jl:jr,l_nk))
+         !Compute maximum shell size for the largest configured sweep
+         !-----------------------------------------------------------
+         if (Schm_autobar_L) then
+            max_cell = 8 * Adz_ILMC_sweep_max
+         else
+            w1       = 2 * Adz_ILMC_sweep_max + 1
+            w2       = w1 - 2
+            max_cell = 2 * (w1**2 + w1*w2 + w2**2)
+         end if
 
-         do k=1,l_nk
-            do j=jl,jr
-            do i=il,ir
-            do n=1,Adz_ILMC_sweep_max
+         !Allocate shared read-only offset tables
+         !(avoids per-point heap allocations and fixed-size 400-element limit)
+         !-------------------------------------------------------------------
+         allocate (n_off(Adz_ILMC_sweep_max))
+         allocate (off_i(max_cell,Adz_ILMC_sweep_max))
+         allocate (off_j(max_cell,Adz_ILMC_sweep_max))
+         allocate (off_k(max_cell,Adz_ILMC_sweep_max))
 
-               w1   = 2*n + 1
-               w2   = w1-2
-               size = 2*(w1**2 + w1*w2 + w2*w2)
+         !Define surrounding cell offsets in the exact original j-k-i order
+         !so floating-point accumulation order is preserved bit-for-bit
+         !-----------------------------------------------------------------
+         do sweep = 1,Adz_ILMC_sweep_max
 
-               allocate (sweep_rd(n,i,j,k)%i_rd(size))
-               allocate (sweep_rd(n,i,j,k)%j_rd(size))
-               allocate (sweep_rd(n,i,j,k)%k_rd(size))
+            n_off(sweep) = 0
 
-            end do
-            end do
-            end do
-         end do
+            dk_m = 0 ; dk_p = 0
+            if (.NOT.Schm_autobar_L) then
+               dk_m = -sweep ; dk_p = sweep
+            end if
 
-         !Define surrounding cells for each sweep
-         !---------------------------------------
-         do k=Adz_k0t,l_nk
+            do dj = -sweep,sweep
 
-            kx_m = k ; kx_p = k
+               do dk = dk_m,dk_p
 
-            do j=jl,jr
-            do i=il,ir
+                  limit_i_L = (dj/=-sweep .and. dj/=sweep)
 
-               do sweep = 1,Adz_ILMC_sweep_max
+                  if (.NOT.Schm_autobar_L) limit_i_L = limit_i_L .and. (dk>-sweep .and. dk<sweep)
 
-                  sweep_rd(sweep,i,j,k)%cell = 0
+                  do di = -sweep,sweep
 
-                  if (.NOT.Schm_autobar_L) then
+                     if (limit_i_L .and. di/=-sweep .and. di/=sweep) cycle
 
-                     kx_m = max(k-sweep,Adz_k0t) ; kx_p = min(k+sweep,l_nk)
+                     n_off(sweep) = n_off(sweep) + 1
 
-                  end if
-
-                  j1 = max(j-sweep,jl) ; j2 = min(j+sweep,jr)
-
-                  do jx = j1,j2
-
-                     do kx = kx_m,kx_p
-
-                        limit_i_L = (jx/=j-sweep.and.jx/=j+sweep)
-
-                        if (.NOT.Schm_autobar_L) limit_i_L = limit_i_L.and.(kx>k-sweep.and.kx<k+sweep)
-
-                        do ix = max(i-sweep,il),min(i+sweep,ir)
-
-                           if (limit_i_L.and.ix/=i-sweep.and.ix/=i+sweep) cycle
-
-                           sweep_rd(sweep,i,j,k)%i_rd(sweep_rd(sweep,i,j,k)%cell + 1) = ix
-                           sweep_rd(sweep,i,j,k)%j_rd(sweep_rd(sweep,i,j,k)%cell + 1) = jx
-                           sweep_rd(sweep,i,j,k)%k_rd(sweep_rd(sweep,i,j,k)%cell + 1) = kx
-
-                           sweep_rd(sweep,i,j,k)%cell = sweep_rd(sweep,i,j,k)%cell + 1
-
-                        end do
-
-                     end do
+                     off_i(n_off(sweep),sweep) = di
+                     off_j(n_off(sweep),sweep) = dj
+                     off_k(n_off(sweep),sweep) = dk
 
                   end do
 
-               end do ! Do sweep
+               end do
 
             end do
-            end do
 
-         end do
+         end do ! Do sweep
 
          done_allocate_L = .true.
 
@@ -219,17 +213,26 @@
 
       end if
 
+      !Allocate thread-local scratch arrays for this tracer call
+      !---------------------------------------------------------
+      allocate (sweep_max(max_cell),sweep_min(max_cell))
+      allocate (i_buf(max_cell),j_buf(max_cell),k_buf(max_cell))
+
 !      call gtmg_start (94, 'X_HALO', 73)
 
-      !Fill Halos of F_ILMC/MIN/MAX/AIR_MASS_M
-      !---------------------------------------
-      if (Adz_set_post_tr==1) &
-      call rpn_comm_xch_halo (air_mass_m,        l_minx,l_maxx,l_miny,l_maxy,l_ni,l_nj,l_nk,G_halox,G_haloy,.false.,.false.,l_ni,0)
-      call rpn_comm_xch_halo (F_ilmc,            l_minx,l_maxx,l_miny,l_maxy,l_ni,l_nj,l_nk,G_halox,G_haloy,.false.,.false.,l_ni,0)
-      call rpn_comm_xch_halo (Adz_post(F_ns)%min,l_minx,l_maxx,l_miny,l_maxy,l_ni,l_nj,l_nk,G_halox,G_haloy,.false.,.false.,l_ni,0)
-      call rpn_comm_xch_halo (Adz_post(F_ns)%max,l_minx,l_maxx,l_miny,l_maxy,l_ni,l_nj,l_nk,G_halox,G_haloy,.false.,.false.,l_ni,0)
+      !Fill Halos of F_ILMC/MIN/MAX/AIR_MASS_M (skipped when caller batched halos)
+      !---------------------------------------------------------------------------
+      do_xch_halo_L = .true.
+      if (present(F_xch_halo_L)) do_xch_halo_L = F_xch_halo_L
 
-      Adz_set_post_tr = 0
+      if (do_xch_halo_L) then
+         if (Adz_set_post_tr==1) &
+         call rpn_comm_xch_halo (air_mass_m,        l_minx,l_maxx,l_miny,l_maxy,l_ni,l_nj,l_nk,G_halox,G_haloy,.false.,.false.,l_ni,0)
+         call rpn_comm_xch_halo (F_ilmc,            l_minx,l_maxx,l_miny,l_maxy,l_ni,l_nj,l_nk,G_halox,G_haloy,.false.,.false.,l_ni,0)
+         call rpn_comm_xch_halo (Adz_post(F_ns)%min,l_minx,l_maxx,l_miny,l_maxy,l_ni,l_nj,l_nk,G_halox,G_haloy,.false.,.false.,l_ni,0)
+         call rpn_comm_xch_halo (Adz_post(F_ns)%max,l_minx,l_maxx,l_miny,l_maxy,l_ni,l_nj,l_nk,G_halox,G_haloy,.false.,.false.,l_ni,0)
+         Adz_set_post_tr = 0
+      end if
 
 !      call gtmg_stop  (94)
 
@@ -275,6 +278,8 @@
 !      call gtmg_stop  (98)
 
       if (Adz_verbose>0) call ilmc_lam_write (3)
+
+      deallocate (sweep_max,sweep_min,i_buf,j_buf,k_buf)
 
 !      call gtmg_stop  (73)
 !

@@ -48,11 +48,13 @@
                                                 mass_tot_p_8,mass_tot_m_8,mass_wei_8,  &
                                                 mass_bc_8,mass_bc_r_8,mass_deficit_8,mass_bc_w_8
 
-      integer,           dimension(F_ntr_bc) :: cycle_tr
+      integer,           dimension(F_ntr_bc) :: cycle_tr,sgn_i_n
 
-      real(kind=REAL64) :: mass_tot_bc_8,mass_bflux_8,proportion_8,lambda_8,corr_8,p_exp_8,H_minus_L_8
+      real(kind=REAL64), dimension(F_ntr_bc) :: p_exp_n_8,sgn_n_8,lambda_n_8
 
-      logical :: LAM_L,almost_zero,reset_epsilon_L,BC_LAM_Aranami_L
+      real(kind=REAL64) :: mass_tot_bc_8,mass_bflux_8,proportion_8,lambda_8,corr_8,p_exp_8,H_minus_L_8,sgn_def_8,pe_8
+
+      logical :: LAM_L,almost_zero,reset_epsilon_L,BC_LAM_Aranami_L,unit_pexp_L
 
       real(kind=REAL64), parameter :: ONE_8=1.d0
 
@@ -104,7 +106,25 @@
 
          mass_deficit_8(n) = mass_tot_m_8(n) - mass_tot_p_8(n)
 
+         !Per-tracer scalars used by the tracer-parallel weight loop below
+         !----------------------------------------------------------------
+         p_exp_n_8(n) = p_exp_8
+         sgn_n_8(n)   = sign(ONE_8,mass_deficit_8(n))
+         sgn_i_n(n)   = int(sgn_n_8(n))
+
+      end do
+
 !         call gtmg_start (16, 'WEIGHT', 74)
+
+      !Prepare Bermejo-Conde correction: tracers are independent, so each tracer is
+      !handled by ONE thread (serial k-j-i loops; same arithmetic as the former code)
+      !-------------------------------------------------------------------------------
+      !$omp parallel do default(shared) private(n,i,j,k,H_minus_L_8,pe_8,sgn_def_8,unit_pexp_L) schedule(static)
+      do n=1,F_ntr_bc
+
+         pe_8        = p_exp_n_8(n)
+         sgn_def_8   = sgn_n_8(n)
+         unit_pexp_L = (pe_8 == ONE_8)
 
          !---------------------------------------------------
          !Prepare Bermejo-Conde correction: Additive approach
@@ -119,8 +139,12 @@
 
                      H_minus_L_8 = F_bc(n)%m(i,j,k) - F_bc(n)%lin(i,j,k)
 
-                     if (int(sign(ONE_8,mass_deficit_8(n))) == int(sign(ONE_8,H_minus_L_8))) then
-                        F_bc(n)%w(i,j,k) = abs(H_minus_L_8)**p_exp_8*sign(ONE_8,mass_deficit_8(n))
+                     if (sgn_i_n(n) == int(sign(ONE_8,H_minus_L_8))) then
+                        if (unit_pexp_L) then
+                           F_bc(n)%w(i,j,k) = abs(H_minus_L_8)*sgn_def_8
+                        else
+                           F_bc(n)%w(i,j,k) = abs(H_minus_L_8)**pe_8*sgn_def_8
+                        end if
                      end if
 
                   end do
@@ -140,8 +164,12 @@
 
                      H_minus_L_8 = F_bc(n)%m(i,j,k) - F_bc(n)%lin(i,j,k)
 
-                     if (int(sign(ONE_8,mass_deficit_8(n))) == int(sign(ONE_8,H_minus_L_8))) then
-                        F_bc(n)%w(i,j,k) = abs(H_minus_L_8)**p_exp_8*sign(ONE_8,mass_deficit_8(n))*max(0.0,F_bc(n)%m(i,j,k))
+                     if (sgn_i_n(n) == int(sign(ONE_8,H_minus_L_8))) then
+                        if (unit_pexp_L) then
+                           F_bc(n)%w(i,j,k) = abs(H_minus_L_8)*sgn_def_8*max(0.0,F_bc(n)%m(i,j,k))
+                        else
+                           F_bc(n)%w(i,j,k) = abs(H_minus_L_8)**pe_8*sgn_def_8*max(0.0,F_bc(n)%m(i,j,k))
+                        end if
                      end if
 
                   end do
@@ -161,8 +189,12 @@
 
                      H_minus_L_8 = F_bc(n)%m(i,j,k) - F_bc(n)%lin(i,j,k)
 
-                     if (int(sign(ONE_8,mass_deficit_8(n))) == int(sign(ONE_8,H_minus_L_8))) then
-                        F_bc(n)%w(i,j,k) = abs(H_minus_L_8)**p_exp_8*sign(ONE_8,mass_deficit_8(n))*pkps(i,j,k)
+                     if (sgn_i_n(n) == int(sign(ONE_8,H_minus_L_8))) then
+                        if (unit_pexp_L) then
+                           F_bc(n)%w(i,j,k) = abs(H_minus_L_8)*sgn_def_8*pkps(i,j,k)
+                        else
+                           F_bc(n)%w(i,j,k) = abs(H_minus_L_8)**pe_8*sgn_def_8*pkps(i,j,k)
+                        end if
                      end if
 
                   end do
@@ -171,14 +203,17 @@
 
          end if
 
-!         call gtmg_stop  (16)
-
       end do
+      !$omp end parallel do
+
+!         call gtmg_stop  (16)
 
       !Evaluate Mass of Tracer for all tracers using Bermejo-Conde (Component %w)
       !--------------------------------------------------------------------------
       call mass_tr_X (mass_wei_8,F_bc,air_mass_m,l_minx,l_maxx,l_miny,l_maxy,l_nk,F_i0,F_in,F_j0,F_jn,F_k0,F_ntr_bc,1)
 
+      !Serial part: diagnostics, skip test and lambda per tracer
+      !---------------------------------------------------------
       do n=1,F_ntr_bc
 
          if (Adz_verbose>0) call Bermejo_Conde_write (1)
@@ -199,9 +234,21 @@
 
          lambda_8 = mass_deficit_8(n)/mass_wei_8(n)
 
+         lambda_n_8(n) = lambda_8
+
          if (Adz_verbose>0) call Bermejo_Conde_write (4)
 
+      end do
+
 !         call gtmg_start (17, 'MINMAX', 74)
+
+      !---------------------------------------------------------------------------
+      !Apply Bermejo-Conde correction: ONE thread per tracer (serial k-j-i loops)
+      !---------------------------------------------------------------------------
+      !$omp parallel do default(shared) private(n,i,j,k,corr_8,bc_wrk) schedule(static)
+      do n=1,F_ntr_bc
+
+         if (cycle_tr(n) == 1) cycle
 
          !---------------------------------------------
          !Apply Bermejo-Conde correction (BC_MIN_MAX=F)
@@ -212,7 +259,7 @@
                do j=F_j0,F_jn
                   do i=F_i0,F_in
 
-                     corr_8 = lambda_8 * F_bc(n)%w(i,j,k)
+                     corr_8 = lambda_n_8(n) * F_bc(n)%w(i,j,k)
 
                      F_bc(n)%m(i,j,k) = F_bc(n)%m(i,j,k) - corr_8
 
@@ -223,13 +270,13 @@
          !---------------------------------------------------
          !Apply Bermejo-Conde correction (BC_MIN_MAX=T) PART1
          !---------------------------------------------------
-         else if (Adz_BC_min_max_L) then
+         else
 
             do k=F_k0,l_nk
                do j=F_j0,F_jn
                   do i=F_i0,F_in
 
-                     corr_8 = lambda_8 * F_bc(n)%w(i,j,k)
+                     corr_8 = lambda_n_8(n) * F_bc(n)%w(i,j,k)
 
                      bc_wrk = F_bc(n)%m(i,j,k) - corr_8
 
@@ -250,9 +297,10 @@
 
          end if
 
-!         call gtmg_stop  (17)
-
       end do
+      !$omp end parallel do
+
+!         call gtmg_stop  (17)
 
 !      call gtmg_start (17, 'MINMAX', 74)
 
@@ -267,6 +315,7 @@
 
          !Apply Proportional mass-fixer due to change in mass
          !---------------------------------------------------
+         !$omp parallel do default(shared) private(n,i,j,k,proportion_8) schedule(static)
          do n=1,F_ntr_bc
 
             if (cycle_tr(n) == 1) cycle
@@ -284,6 +333,7 @@
             end do
 
          end do
+         !$omp end parallel do
 
       end if
 
