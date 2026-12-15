@@ -50,7 +50,7 @@
       real, dimension(:,:,:), pointer :: qt0i
       real(kind=REAL64), dimension(:,:  ), pointer :: fl_0_8
       real(kind=REAL64), dimension(:,:,:), pointer :: sumqi_8
-      real(kind=REAL64) :: l_avg_8(2),g_avg_ps_1_8,g_avg_ps_0_8,g_avg_fl_0_8,substract_8,sum_lcl(2)
+      real(kind=REAL64) :: l_avg_8(2),g_avg_ps_1_8,g_avg_ps_0_8,g_avg_fl_0_8,substract_8,sum_lcl(2),row_1_8,row_2_8
       real(kind=REAL64) :: gathV(2,Ptopo_numproc*Ptopo_ncolors),gathS(Ptopo_numproc*Ptopo_ncolors)
 
 !---------------------------------------------------------------------
@@ -69,6 +69,9 @@
       sumqi_8(l_minx:l_maxx,l_miny:l_maxy,1:l_nk) => WS1_8(dim+1:); dim=dim+dimV
       thread_sum(1:2,0:OMP_max_threads-1) => WS1_8(dim+1:) ; dim= dim+2*OMP_max_threads
       g_avg_8(1:2) => WS1_8(dim+1:) ; dim= dim+2
+
+      !Shared per-row partial sums (allocated once, all threads must call)
+      call hlt_row_sum_init (l_miny,l_maxy,2)
 
       
       !Update Pressure PW_MOINS in accordance with TIME M
@@ -175,19 +178,22 @@
 
          !Estimate air mass on CORE at TIME P
          !-----------------------------------
-         sum_lcl= 0.d0
+         !Row-wise partial sums: result does not depend on the number of OpenMP threads
 !$omp do
          do j=1+pil_s,l_nj-pil_n
+            row_1_8 = 0.d0
             do i=1+pil_w,l_ni-pil_e
-               sum_lcl(1)= sum_lcl(1) +  p0_1_8(i,j) * geomh_area_mask_8(i,j)
+               row_1_8 = row_1_8 + p0_1_8(i,j) * geomh_area_mask_8(i,j)
             end do
+            hlt_row_sum_8(j,1) = row_1_8
          end do
-!$omp end do nowait
-         thread_sum(1,OMP_get_thread_num()) = sum_lcl(1)
-!$OMP BARRIER
+!$omp end do
 
 !$omp single
-         l_avg_8(1) = sum(thread_sum(1,:))
+         l_avg_8(1) = 0.d0
+         do j=1+pil_s,l_nj-pil_n
+            l_avg_8(1) = l_avg_8(1) + hlt_row_sum_8(j,1)
+         end do
          call MPI_Allgather(l_avg_8,1,MPI_DOUBLE_PRECISION,gathS,1,MPI_DOUBLE_PRECISION,comm,err)
          g_avg_8(1) = sum(gathS)
 !$omp end single
@@ -274,41 +280,48 @@
 !$omp end do
         end if
 
-        sum_lcl(1)= 0.d0
-        sum_lcl(2)= 0.d0
         g_avg_8(1)= 0.d0
         g_avg_8(2)= 0.d0
+!Row-wise partial sums: result does not depend on the number of OpenMP threads
 !$omp do
         do j=1+pil_s,l_nj-pil_n
+         row_1_8 = 0.d0
          do i=1+pil_w,l_ni-pil_e
-            sum_lcl(1)= sum_lcl(1) +  p0_0_8(i,j) * geomh_area_mask_8(i,j)
+            row_1_8 = row_1_8 + p0_0_8(i,j) * geomh_area_mask_8(i,j)
          end do
+         hlt_row_sum_8(j,1) = row_1_8
         end do
-!$omp end do nowait
-        thread_sum(1,OMP_get_thread_num()) = sum_lcl(1)
-
+!$omp end do
         if (LAM_L) then
 !$omp do
          do j=Adz_j0b,Adz_jnb
+            row_2_8 = 0.d0
             do i=Adz_i0b,Adz_inb
-               sum_lcl(2) = sum_lcl(2) + fl_0_8(i,j) * geomh_area_mask_8(i,j)
+               row_2_8 = row_2_8 + fl_0_8(i,j) * geomh_area_mask_8(i,j)
             end do
+            hlt_row_sum_8(j,2) = row_2_8
          end do
-!$omp end do nowait
-         thread_sum(2,OMP_get_thread_num()) = sum_lcl(2)
-!$OMP BARRIER
+!$omp end do
 !$omp single
-         l_avg_8(1) = sum(thread_sum(1,:))
-         l_avg_8(2) = sum(thread_sum(2,:))
+         l_avg_8(1) = 0.d0
+         l_avg_8(2) = 0.d0
+         do j=1+pil_s,l_nj-pil_n
+            l_avg_8(1) = l_avg_8(1) + hlt_row_sum_8(j,1)
+         end do
+         do j=Adz_j0b,Adz_jnb
+            l_avg_8(2) = l_avg_8(2) + hlt_row_sum_8(j,2)
+         end do
          call MPI_Allgather(l_avg_8,2,MPI_DOUBLE_PRECISION,gathV,2,MPI_DOUBLE_PRECISION,comm,err)
          do i=1,2
             g_avg_8(i) = sum(gathV(i,:))
          end do
 !$omp end single
         else
-!$OMP BARRIER
 !$omp single
-         l_avg_8(1) = sum(thread_sum(1,:))
+         l_avg_8(1) = 0.d0
+         do j=1+pil_s,l_nj-pil_n
+            l_avg_8(1) = l_avg_8(1) + hlt_row_sum_8(j,1)
+         end do
          call MPI_Allgather(l_avg_8,1,MPI_DOUBLE_PRECISION,gathS,1,MPI_DOUBLE_PRECISION,comm,err)
          g_avg_8(1) = sum(gathS)
 !$omp end single

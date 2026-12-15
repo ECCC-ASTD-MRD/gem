@@ -52,6 +52,7 @@
       logical, save :: done_yy_initial_L = .false.
       real(kind=REAL64), dimension(:,:  ), pointer :: p0_dry_8
       real(kind=REAL64) :: sum_lcl(2),l_avg_8,x_avg_8,gathS(Ptopo_numproc*Ptopo_ncolors)
+      real(kind=REAL64) :: row_1_8,row_2_8
       logical :: almost_zero
 !$omp threadprivate(done_area_L,done_yy_initial_L)
 
@@ -76,30 +77,37 @@
 
       comm = RPN_COMM_comm ('MULTIGRID')
 
+      !Shared per-row partial sums (allocated once, all threads must call)
+      call hlt_row_sum_init (l_miny,l_maxy,2)
+
       !Estimate area
       !-------------
       if (.not.done_area_L) then
 
-      sum_lcl(1)=0.d0
-      sum_lcl(2)=0.d0
+      !Row-wise partial sums: result does not depend on the number of OpenMP threads
 !$omp do
          do j=1+pil_s,l_nj-pil_n
+            row_1_8 = 0.d0
+            row_2_8 = 0.d0
             do i=1+pil_w,l_ni-pil_e
-               sum_lcl(1)= sum_lcl(1) + geomh_area_mask_8(i,j)
-               if (fis0(i,j) > 1.) sum_lcl(2) = sum_lcl(2) + geomh_area_mask_8(i,j)
+               row_1_8 = row_1_8 + geomh_area_mask_8(i,j)
+               if (fis0(i,j) > 1.) row_2_8 = row_2_8 + geomh_area_mask_8(i,j)
             end do
+            hlt_row_sum_8(j,1) = row_1_8
+            hlt_row_sum_8(j,2) = row_2_8
          end do
-!$omp end do nowait
-         thread_sum(1,OMP_get_thread_num()) = sum_lcl(1)
-         thread_sum(2,OMP_get_thread_num()) = sum_lcl(2)
-!$OMP BARRIER
+!$omp end do
 
 !$omp single
-         l_avg_8 = sum(thread_sum(1,:))
+         l_avg_8 = 0.d0
+         x_avg_8 = 0.d0
+         do j=1+pil_s,l_nj-pil_n
+            l_avg_8 = l_avg_8 + hlt_row_sum_8(j,1)
+            x_avg_8 = x_avg_8 + hlt_row_sum_8(j,2)
+         end do
          call MPI_Allgather(l_avg_8,1,MPI_DOUBLE_PRECISION,gathS,1,MPI_DOUBLE_PRECISION,comm,err)
          PSADJ_scale_8 = sum(gathS)
 
-         x_avg_8 = sum(thread_sum(2,:))
          call MPI_Allgather(x_avg_8,1,MPI_DOUBLE_PRECISION,gathS,1,MPI_DOUBLE_PRECISION,comm,err)
          PSADJ_fact_8  = sum(gathS)/PSADJ_scale_8
 
@@ -155,19 +163,22 @@
 
       !Store air mass at initial time
       !------------------------------
-      sum_lcl(1) = 0.0d0
+      !Row-wise partial sums: result does not depend on the number of OpenMP threads
 !$omp do
       do j=1+pil_s,l_nj-pil_n
+         row_1_8 = 0.d0
          do i=1+pil_w,l_ni-pil_e
-            sum_lcl(1) = sum_lcl(1) + p0_1_8(i,j) * geomh_area_mask_8(i,j)
+            row_1_8 = row_1_8 + p0_1_8(i,j) * geomh_area_mask_8(i,j)
          end do
+         hlt_row_sum_8(j,1) = row_1_8
       end do
-!$omp end do nowait
-      thread_sum(1,OMP_get_thread_num()) = sum_lcl(1)
-!$OMP BARRIER
+!$omp end do
 
 !$omp single
-      l_avg_8 = sum(thread_sum(1,:))
+      l_avg_8 = 0.d0
+      do j=1+pil_s,l_nj-pil_n
+         l_avg_8 = l_avg_8 + hlt_row_sum_8(j,1)
+      end do
       call MPI_Allgather(l_avg_8,1,MPI_DOUBLE_PRECISION,gathS,1,MPI_DOUBLE_PRECISION,comm,err)
 
       PSADJ_g_avg_ps_initial_8 = sum(gathS) * PSADJ_scale_8

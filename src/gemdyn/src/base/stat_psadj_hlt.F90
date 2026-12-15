@@ -51,13 +51,16 @@
       integer :: err,i,j,i0_sb,in_sb,j0_sb,jn_sb,k0_sb,comm
       logical :: do_subset_GY_L
       real(kind=REAL64), dimension(:,:), pointer :: p0_wet_8,p0_dry_8
-      real(kind=REAL64) :: l_avg_8(2),g_avg_ps_wet_8,g_avg_ps_dry_8,sum_lcl(2)
+      real(kind=REAL64) :: l_avg_8(2),g_avg_ps_wet_8,g_avg_ps_dry_8,sum_lcl(2),row_1_8,row_2_8
       real(kind=REAL64) :: gathV(2,Ptopo_numproc*Ptopo_ncolors)
       character(len= 7) :: time_S
 !
 !---------------------------------------------------------------------
 !
       comm = RPN_COMM_comm ('MULTIGRID')
+
+      !Shared per-row partial sums (allocated once, all threads must call)
+      call hlt_row_sum_init (l_miny,l_maxy,2)
 
       p0_dry_8 => p0_0_8
       p0_wet_8 => p0_1_8
@@ -124,23 +127,26 @@
 
       !Estimate Wet/Dry air mass on CORE
       !---------------------------------
-      sum_lcl(1) = 0.0d0
-      sum_lcl(2) = 0.0d0
+      !Row-wise partial sums: result does not depend on the number of OpenMP threads
 !$omp do
       do j=1+pil_s,l_nj-pil_n
+         row_1_8 = 0.0d0
+         row_2_8 = 0.0d0
          do i=1+pil_w,l_ni-pil_e
-            sum_lcl(1) = sum_lcl(1) + p0_wet_8(i,j) * geomh_area_mask_8(i,j)
-            sum_lcl(2) = sum_lcl(2) + p0_dry_8(i,j) * geomh_area_mask_8(i,j)
+            row_1_8 = row_1_8 + p0_wet_8(i,j) * geomh_area_mask_8(i,j)
+            row_2_8 = row_2_8 + p0_dry_8(i,j) * geomh_area_mask_8(i,j)
          end do
+         hlt_row_sum_8(j,1) = row_1_8
+         hlt_row_sum_8(j,2) = row_2_8
       end do
-!$omp end do nowait
-      thread_sum(1,OMP_get_thread_num()) = sum_lcl(1)
-      thread_sum(2,OMP_get_thread_num()) = sum_lcl(2)
-!$OMP BARRIER
-
+!$omp end do
 !$omp single
-      l_avg_8(1) = sum(thread_sum(1,:))
-      l_avg_8(2) = sum(thread_sum(2,:))
+      l_avg_8(1) = 0.0d0
+      l_avg_8(2) = 0.0d0
+      do j=1+pil_s,l_nj-pil_n
+         l_avg_8(1) = l_avg_8(1) + hlt_row_sum_8(j,1)
+         l_avg_8(2) = l_avg_8(2) + hlt_row_sum_8(j,2)
+      end do
       call MPI_Allgather(l_avg_8,2,MPI_DOUBLE_PRECISION,gathV,2,MPI_DOUBLE_PRECISION,comm,err)
       do i=1,2
          g_avg_8(i) = sum(gathV(i,:))
@@ -194,27 +200,30 @@
            endif
          endif !F_TIME
 
-         sum_lcl(1) = 0.0d0
-         sum_lcl(2) = 0.0d0
+         !Row-wise partial sums: result does not depend on the number of OpenMP threads
 !$omp do
          do j=j0_sb,jn_sb
-           do i=i0_sb,in_sb
-            sum_lcl(1) = sum_lcl(1) + p0_wet_8(i,j) * geomh_area_mask_8(i,j)
-            sum_lcl(2) = sum_lcl(2) + p0_dry_8(i,j) * geomh_area_mask_8(i,j)
-           end do
+            row_1_8 = 0.0d0
+            row_2_8 = 0.0d0
+            do i=i0_sb,in_sb
+               row_1_8 = row_1_8 + p0_wet_8(i,j) * geomh_area_mask_8(i,j)
+               row_2_8 = row_2_8 + p0_dry_8(i,j) * geomh_area_mask_8(i,j)
+            end do
+            hlt_row_sum_8(j,1) = row_1_8
+            hlt_row_sum_8(j,2) = row_2_8
          end do
-!$omp end do nowait
-         thread_sum(1,OMP_get_thread_num()) = sum_lcl(1)
-         thread_sum(2,OMP_get_thread_num()) = sum_lcl(2)
-!$OMP BARRIER
-
+!$omp end do
 !$omp single
-         l_avg_8(1) = sum(thread_sum(1,:))
-         l_avg_8(2) = sum(thread_sum(2,:))
+         l_avg_8(1) = 0.0d0
+         l_avg_8(2) = 0.0d0
+         do j=j0_sb,jn_sb
+            l_avg_8(1) = l_avg_8(1) + hlt_row_sum_8(j,1)
+            l_avg_8(2) = l_avg_8(2) + hlt_row_sum_8(j,2)
+         end do
          if (Ptopo_couleur/=0) l_avg_8(1:2) = 0.0d0
          call MPI_Allgather(l_avg_8,2,MPI_DOUBLE_PRECISION,gathV,2,MPI_DOUBLE_PRECISION,comm,err)
          do i=1,2
-           g_avg_8(i) = sum(gathV(i,:))
+            g_avg_8(i) = sum(gathV(i,:))
          end do
 !$omp end single
 

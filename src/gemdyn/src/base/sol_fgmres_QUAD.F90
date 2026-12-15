@@ -60,6 +60,9 @@
       real(kind=REAL64) :: t, conv, local_dot(2), glb_dot(2), l_avg_8(2), r_avg_8(2)
       real(kind=REAL64), dimension(sol_im+1,2) :: v_local_prod, v_prod, v_avg_8
       real(kind=REAL64) :: wro2, wnu, wr0, residual, Rel_tolerance
+      real(kind=REAL64) :: dot_s1, dot_s2
+      real(kind=REAL64), allocatable, save :: dot_lvl8(:,:)
+      integer :: dot_ncol, dot_c1, dot_c2
       real(kind=REAL128) :: rrp, wrr2
 !
 !     ---------------------------------------------------------------
@@ -68,45 +71,52 @@
 
       outiter= 0 ; nbiter= 0 ; conv= 0.d0
 
+      !Shared per-level partial sums for all dot products (thread-count independent results)
+      dot_ncol = 2*(sol_im+1)+3
+!$omp single
+      if (.not.allocated(dot_lvl8)) allocate (dot_lvl8(Sol_k0:l_nk,dot_ncol))
+!$omp end single
+
+
       ! Residual of the initial iterate
       call matvec_hlt ( solution  , ldnh_minx,ldnh_maxx,ldnh_miny,ldnh_maxy,&
                         work_space, sol_imin,sol_imax,sol_jmin,sol_jmax, l_nk )
 
       !  Compute ||b*b|| to determine the required error for convergence
 
-      local_dot(1)=0.d0
-!!$omp master
-!$omp do collapse(2)
+!$omp do
       do k=Sol_k0,l_nk
+         dot_s1 = 0.d0
          do j=Sol_j0,Sol_jn
             do i=Sol_i0,Sol_in
                vv(i,j,k,1)  = rhs_b(i,j,k) - work_space(i,j,k)
-               local_dot(1) = local_dot(1) + (rhs_b(i,j,k)*rhs_b(i,j,k))
+               dot_s1 = dot_s1 + (rhs_b(i,j,k)*rhs_b(i,j,k))
             end do
          end do
+         dot_lvl8(k,1) = dot_s1
       end do
 !$omp enddo
-!!$omp end master
 
       do ! MAIN OUTER ITERATION
-         local_dot(2)=0.d0
-!!$omp master
-!$omp do collapse(2)
+         !Per-level partial sums: result independent of the number of threads
+!$omp do
          do k=Sol_k0,l_nk
+            dot_s2 = 0.d0
             do j=Sol_j0,Sol_jn
                do i=Sol_i0,Sol_in
-                  local_dot(2) = local_dot(2) + (vv(i, j, k, 1) * vv(i, j, k, 1))
+                  dot_s2 = dot_s2 + (vv(i, j, k, 1) * vv(i, j, k, 1))
                end do
             end do
+            dot_lvl8(k,2) = dot_s2
          end do
 !$omp enddo
-!!$omp end master
-         thread_s(1:2,OMP_get_thread_num()) = local_dot(1:2)
-!$OMP BARRIER
 
 !$omp single
-         l_avg_8(1) = sum(thread_s(1,:))
-         l_avg_8(2) = sum(thread_s(2,:))
+         l_avg_8(1) = 0.d0 ; l_avg_8(2) = 0.d0
+         do k=Sol_k0,l_nk
+            l_avg_8(1) = l_avg_8(1) + dot_lvl8(k,1)
+            l_avg_8(2) = l_avg_8(2) + dot_lvl8(k,2)
+         end do
          call RPN_COMM_allreduce(l_avg_8, glb_dot, 2, "MPI_double_precision", "MPI_sum", "MULTIGRID", ierr)
          wr0      = sqrt(glb_dot(1))
          residual = sqrt(glb_dot(2))
@@ -165,26 +175,31 @@
             v_prod        = 0.d0
 
             do it=1,initer+1
-!!$omp master
-!$omp do collapse(2)
+               dot_c1 = 2*it+1 ; dot_c2 = 2*it+2
+!$omp do
                do k=Sol_k0,l_nk
+                  dot_s1 = 0.d0 ; dot_s2 = 0.d0
                   do j=Sol_j0,Sol_jn
                      do i=Sol_i0,Sol_in
-                        v_local_prod(it,1) = v_local_prod(it,1) + ( vv(i, j, k, it) * vv(i, j, k, initer  ) )
-                        v_local_prod(it,2) = v_local_prod(it,2) + ( vv(i, j, k, it) * vv(i, j, k, initer+1) )
+                        dot_s1 = dot_s1 + ( vv(i, j, k, it) * vv(i, j, k, initer  ) )
+                        dot_s2 = dot_s2 + ( vv(i, j, k, it) * vv(i, j, k, initer+1) )
                      end do
                   end do
+                  dot_lvl8(k,dot_c1) = dot_s1
+                  dot_lvl8(k,dot_c2) = dot_s2
                end do
-!$omp enddo
-!!$omp end master
-               thread_s2(1:2,it,OMP_get_thread_num()) = v_local_prod(it,1:2)
+!$omp enddo nowait
             enddo
 !$omp BARRIER
 
 !$omp single
             do it =1,initer+1
-               v_avg_8(it,1) = sum(thread_s2(1,it,:))
-               v_avg_8(it,2) = sum(thread_s2(2,it,:))
+               dot_c1 = 2*it+1 ; dot_c2 = 2*it+2
+               v_avg_8(it,1) = 0.d0 ; v_avg_8(it,2) = 0.d0
+               do k=Sol_k0,l_nk
+                  v_avg_8(it,1) = v_avg_8(it,1) + dot_lvl8(k,dot_c1)
+                  v_avg_8(it,2) = v_avg_8(it,2) + dot_lvl8(k,dot_c2)
+               end do
             enddo
             call RPN_COMM_allreduce(v_avg_8(1:initer+1,:), v_prod(1:initer+1,:), (initer+1)*2,&
                                     "MPI_double_precision", "MPI_sum", "MULTIGRID", ierr)
@@ -224,17 +239,12 @@
 !$omp end single
 
             ! Compute wrr2=rr(:,initer+1)*rr(:,initer+1) needed in the computation of vv(:,:,:,initer+1) estimated norm
-            rrp=0.d0 ; wrr2=0.d0
-!$omp do
+!$omp single
+            wrr2 = 0.q0
             do i=1,initer
-               rrp = rrp + real(rr(i,initer+1), kind=REAL128)**2
+               wrr2 = wrr2 + real(rr(i,initer+1), kind=REAL128)**2
             enddo
-!$omp enddo
-            thread_s(4,OMP_get_thread_num()) = real(rrp, kind=REAL64)
-            thread_s128(4,OMP_get_thread_num()) = rrp
-!$omp BARRIER
-
-            wrr2  = sum(thread_s128(4,:))
+!$omp end single copyprivate(wrr2)
 
             do it=1,initer
 !$omp do collapse(2)
@@ -257,23 +267,24 @@
             ! Or in case (wro2-wrr2)<= 0 compute exact norm
             else
                
-               local_dot(1) = 0.d0; lcl_sum=0.d0
-!!$omp master
-!$omp do collapse(2)
+               lcl_sum=0.d0
+!$omp do
                do k=Sol_k0,l_nk
+                  dot_s1 = 0.d0
                   do j=Sol_j0,Sol_jn
                      do i=Sol_i0,Sol_in
-                        local_dot(1) = local_dot(1) + (vv(i, j, k, initer+1) * vv(i, j, k, initer+1))
+                        dot_s1 = dot_s1 + (vv(i, j, k, initer+1) * vv(i, j, k, initer+1))
                      end do
                   end do
+                  dot_lvl8(k,dot_ncol) = dot_s1
                end do
 !$omp enddo
-!!$omp end master
-               thread_s(3,OMP_get_thread_num()) = local_dot(1)
-!$OMP BARRIER
 
 !$omp single
-               r_avg_8 = sum(thread_s(3,:))
+               r_avg_8 = 0.d0
+               do k=Sol_k0,l_nk
+                  r_avg_8(1) = r_avg_8(1) + dot_lvl8(k,dot_ncol)
+               end do
                call RPN_COMM_allreduce(r_avg_8,wnu,1,"MPI_double_precision","MPI_sum","MULTIGRID",ierr)
                rr(initer+1,initer+1) = sqrt(wnu)
 !$omp end single

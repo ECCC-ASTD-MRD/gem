@@ -48,53 +48,58 @@
       include 'mpif.h'
       include 'rpn_comm.inc'
       integer :: i,j,k,err,comm
-      real(kind=REAL64) :: c_mass_8, c_avg_8
+      real(kind=REAL64) :: row_8, c_avg_8, mass_8
       real(kind=REAL64) :: gathS(Ptopo_numproc*Ptopo_ncolors)
 !
 !---------------------------------------------------------------------
-!     
-      c_mass_8 = 0.0d0
+!
+      !Shared per-row partial sums (allocated once, all threads must call)
+      call hlt_row_sum_init (F_miny,F_maxy,1)
 
-      !Evaluate Local Mass
-      !-------------------
+      !Evaluate Local Mass: one partial sum per row j (independent of the number of threads)
+      !-------------------------------------------------------------------------------------
       if (Schm_autobar_L) then
-      
+
 !$omp do
          do j=F_j0,F_jn
+            row_8 = 0.0d0
             do i=F_i0,F_in
-               c_mass_8 = c_mass_8 + F_tracer(i,j,1) * geomh_area_mask_8(i,j)
+               row_8 = row_8 + F_tracer(i,j,1) * geomh_area_mask_8(i,j)
             end do
+            hlt_row_sum_8(j,1) = row_8
          end do
-!$omp enddo nowait
+!$omp enddo
 
       else
 
-!$omp do collapse(2)
-         do k=F_k0,F_nk
-            do j=F_j0,F_jn
+!$omp do
+         do j=F_j0,F_jn
+            row_8 = 0.0d0
+            do k=F_k0,F_nk
                do i=F_i0,F_in
-                  c_mass_8 = c_mass_8 + F_tracer(i,j,k) * F_air_mass(i,j,k) * geomh_mask_8(i,j)
+                  row_8 = row_8 + F_tracer(i,j,k) * F_air_mass(i,j,k) * geomh_mask_8(i,j)
                end do
             end do
+            hlt_row_sum_8(j,1) = row_8
          end do
-!$omp enddo nowait 
+!$omp enddo
 
       end if
-      thread_sum(1,OMP_get_thread_num()) = c_mass_8
 
       comm = RPN_COMM_comm ('MULTIGRID')
-!$OMP BARRIER
 
-      !Evaluate Global Mass
-      !----------------------------------------
+      !Evaluate Global Mass (fixed summation order)
+      !--------------------------------------------
 !$omp single
-      c_avg_8=sum(thread_sum(1,:))
+      c_avg_8 = 0.0d0
+      do j=F_j0,F_jn
+         c_avg_8 = c_avg_8 + hlt_row_sum_8(j,1)
+      end do
       call MPI_Allgather(c_avg_8,1,MPI_DOUBLE_PRECISION,gathS,1,MPI_DOUBLE_PRECISION,comm,err)
+      mass_8 = sum(gathS)
+!$omp end single copyprivate(mass_8)
 
-      g_avg_8(1) = sum(gathS) 
-!$omp end single
-
-      F_mass_tracer_8 = g_avg_8(1)
+      F_mass_tracer_8 = mass_8
 !
 !---------------------------------------------------------------------
 !
