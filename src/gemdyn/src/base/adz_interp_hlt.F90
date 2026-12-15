@@ -180,7 +180,7 @@ contains
             end do
          endif
       end do
-!$omp enddo nowait
+!$omp enddo
 !---------------------------------------------------------------------
 !
       return
